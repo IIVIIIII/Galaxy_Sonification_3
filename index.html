@@ -1,0 +1,819 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>GALAXY SONIFICATION</title>
+<link rel="icon" href="data:,">
+<style>
+  body{
+    margin:0; padding:0;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background:#0b0b0b; color:#fff;
+    display:flex; flex-direction:column; align-items:center;
+    min-height:100vh;
+  }
+  header{ width:min(1150px,94vw); padding:18px 0 10px; }
+  h1{ margin:0 0 6px; font-size:22px; font-weight:800; letter-spacing:.6px; }
+  .small{ opacity:.85; font-size:14px; line-height:1.35; }
+  .panel{
+    width:min(1150px,94vw);
+    background:#111; border:1px solid #333; border-radius:12px;
+    padding:12px 14px; margin:10px 0 14px;
+    display:flex; flex-wrap:wrap; gap:12px;
+    align-items:center; justify-content:space-between;
+  }
+  .badge{
+    display:inline-block; padding:6px 10px; border-radius:999px;
+    border:1px solid #A600FF; color:#A600FF;
+    font-weight:800; letter-spacing:.3px;
+  }
+  button{
+    font-size:14px; padding:10px 14px; border-radius:10px;
+    cursor:pointer; border:2px solid #A600FF;
+    transition:.15s;
+    background:transparent; color:#A600FF;
+  }
+  button.primary{ background:#A600FF; color:#fff; }
+  button:disabled{ opacity:.45; cursor:not-allowed; }
+  #stageWrap{
+    width:min(1150px,94vw);
+    border:1px solid #333; border-radius:14px;
+    background: radial-gradient(1200px 700px at 50% 40%, #151515 0%, #0b0b0b 62%, #050505 100%);
+    overflow:hidden;
+  }
+  canvas{ display:block; width:100%; height:auto; }
+  #feedback{
+    width:min(1150px,94vw);
+    margin:12px 0 22px;
+    font-size:16px; min-height:24px;
+  }
+  .ok{ color:#A600FF; }
+  .bad{ color:#ff4d4d; }
+  .mono{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+  .row{ display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>GALAXY SONIFICATION</h1>
+  <div class="small">
+    Target type: <span id="targetType" class="badge">…</span><br/>
+    Move mouse to interpolate between 3 dots. Click the dot whose galaxy matches the target type.
+  </div>
+</header>
+
+<div class="panel">
+  <div class="row">
+    <button id="audioBtn" class="primary">Start Audio</button>
+    <button id="nextBtn" disabled>Next Round</button>
+    <span class="small mono" id="status"></span>
+  </div>
+</div>
+
+<div id="stageWrap">
+  <canvas id="stage" width="1150" height="660"></canvas>
+</div>
+
+<div id="feedback"></div>
+
+<script>
+// =============================================================
+// CONFIG (requested defaults)
+// =============================================================
+const CENTER_MIDI = 24;      // C1 center
+const GRID_RADIUS_DRAW = 3;  // Tonnetz radius ONLY 3
+const DOT_RADIUS_PLACE = 2;  // place galaxies within radius 2
+const HEX_SIZE = 46;
+
+const DOT_R = 10;
+const EPS = 1e-3;
+
+// Specbin decode normalization
+const TARGET_PEAK = 1.0;
+const PEAK_NORM_THRESHOLD = 0.1;
+
+// PV params (must match specbins)
+const PV_SR = 48000;
+const PV_NFFT = 2048;
+const PV_HOP = 256;
+
+// LOUDNESS knobs (requested)
+let MASTER_GAIN = 5;
+const PV_OUTPUT_GAIN = 200.0;
+const PV_RATE = 1.0;
+
+const RES_Q = 22;
+const RES_WET = 1.0;
+const RES_OUT_GAIN = 4;
+const RES_NOISE_AMP = 0.00035;
+const RES_GAIN_ALPHA = 0.985;
+const RES_FREQ_ALPHA = 0.985;
+
+// Keep triangle osc bank in the graph (no sliders/UI)
+const OSC_OUT_GAIN = 0.25;
+const OSC_GAIN_ALPHA = 0.985;
+const OSC_FREQ_ALPHA = 0.985;
+
+const N_BANDS = 49;
+
+// RAMP settings (keep pop control)
+const START_PRE_ROLL_MS = 80;
+const START_FADE_SEC = 0.18;
+const SWAP_FADE_OUT_SEC = 0.03;
+const SWAP_FADE_IN_SEC  = 0.10;
+const SWAP_DELAY_MS = 40;
+
+// =============================================================
+// DOM
+// =============================================================
+const el = (id)=>document.getElementById(id);
+function setFeedback(msg, cls){
+  el("feedback").className = cls || "";
+  el("feedback").textContent = msg;
+}
+function choice(arr){ return arr[Math.floor(Math.random()*arr.length)]; }
+
+// =============================================================
+// AUDIO GLOBALS
+// =============================================================
+let ac = null;
+let pvNode = null;
+let resNode = null;
+let oscNode = null;
+
+let resMix = null;
+let oscMix = null;
+let hp = null;
+let master = null;
+
+let audioReady = false;
+
+// =============================================================
+// Helpers
+// =============================================================
+function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+function rampMaster(to, seconds){
+  if (!master || !ac) return;
+  const now = ac.currentTime;
+  master.gain.cancelScheduledValues(now);
+  master.gain.setValueAtTime(master.gain.value, now);
+  master.gain.linearRampToValueAtTime(to, now + seconds);
+}
+
+// =============================================================
+// Tonnetz math (axial coords)
+// =============================================================
+function tonnetzOffsetSemitones(q, r){ return 7*q + 4*r; }
+
+function axialToPixel(q, r, size, originX, originY){
+  const x = size * Math.sqrt(3) * (q + r/2);
+  const y = size * 1.5 * r;
+  return { x: x + originX, y: y + originY };
+}
+
+function pixelToAxial(x, y, size, originX, originY){
+  const px = x - originX;
+  const py = y - originY;
+  const q = (Math.sqrt(3)/3 * px - 1/3 * py) / size;
+  const r = (2/3 * py) / size;
+  return { q, r };
+}
+
+function axialRound(q, r){
+  let x = q, z = r, y = -x - z;
+  let rx = Math.round(x), ry = Math.round(y), rz = Math.round(z);
+  const xDiff = Math.abs(rx - x), yDiff = Math.abs(ry - y), zDiff = Math.abs(rz - z);
+  if (xDiff > yDiff && xDiff > zDiff) rx = -ry - rz;
+  else if (yDiff > zDiff) ry = -rx - rz;
+  else rz = -rx - ry;
+  return { q: rx, r: rz };
+}
+
+function inRadius(q, r, radius){
+  const x = q, z = r, y = -x - z;
+  return Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) <= radius;
+}
+
+function buildGrid(radius){
+  const cells = [];
+  for (let q=-radius; q<=radius; q++){
+    for (let r=-radius; r<=radius; r++){
+      if (inRadius(q,r,radius)) cells.push({q,r});
+    }
+  }
+  return cells;
+}
+
+const GRID_DRAW = buildGrid(GRID_RADIUS_DRAW);
+const GRID_DOT  = buildGrid(DOT_RADIUS_PLACE);
+
+function pointInHex(px, py, cx, cy, size){
+  const x = Math.abs(px - cx) / size;
+  const y = Math.abs(py - cy) / size;
+  return (y <= 1.0) && (Math.sqrt(3)*x + y <= 2.0);
+}
+
+function randomPointInCell(q, r, size, originX, originY){
+  const c = axialToPixel(q,r,size,originX,originY);
+  for (let tries=0; tries<200; tries++){
+    const px = c.x + (Math.random()*2 - 1) * size;
+    const py = c.y + (Math.random()*2 - 1) * size;
+    if (pointInHex(px,py,c.x,c.y,size)) return {x:px,y:py};
+  }
+  return {x:c.x, y:c.y};
+}
+
+function pixelToCellIfOnGrid(x,y,size,originX,originY, radius){
+  const fr = pixelToAxial(x,y,size,originX,originY);
+  const rr = axialRound(fr.q, fr.r);
+  if (!inRadius(rr.q, rr.r, radius)) return null;
+  return rr;
+}
+
+// =============================================================
+// Pitch-class label helpers
+// =============================================================
+const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+function pcFromQR(q,r){
+  const semis = ((tonnetzOffsetSemitones(q,r) % 12) + 12) % 12;
+  return semis;
+}
+function pcNameFromQR(q,r){
+  return NOTE_NAMES[pcFromQR(q,r)];
+}
+
+// =============================================================
+// Rendering (no fill) + pitch class names
+// =============================================================
+const canvas = el("stage");
+const ctx = canvas.getContext("2d");
+
+function drawHexOutline(cx, cy, size){
+  const corners = [];
+  for (let i=0; i<6; i++){
+    const angle = (Math.PI/180) * (60*i - 30);
+    corners.push({x: cx + size*Math.cos(angle), y: cy + size*Math.sin(angle)});
+  }
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  for (let i=1; i<6; i++) ctx.lineTo(corners[i].x, corners[i].y);
+  ctx.closePath();
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+}
+
+function drawPitchClassLabel(cx, cy, label){
+  ctx.fillStyle = "rgba(255,255,255,0.78)";
+  ctx.font = "12px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, cx, cy);
+}
+
+function drawDot(dot, label){
+  ctx.beginPath();
+  ctx.arc(dot.x, dot.y, DOT_R, 0, Math.PI*2);
+  ctx.fillStyle = "rgba(166,0,255,0.35)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(166,0,255,0.95)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.font = "12px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(label, dot.x, dot.y - DOT_R - 6);
+}
+
+function render(galaxies){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  const originX = canvas.width/2;
+  const originY = canvas.height/2 + 12;
+
+  for (const cell of GRID_DRAW){
+    const p = axialToPixel(cell.q, cell.r, HEX_SIZE, originX, originY);
+    drawHexOutline(p.x, p.y, HEX_SIZE);
+    drawPitchClassLabel(p.x, p.y, pcNameFromQR(cell.q, cell.r));
+  }
+
+  for (let i=0; i<galaxies.length; i++){
+    drawDot(galaxies[i].dot, `Galaxy ${String.fromCharCode(65+i)}`);
+  }
+
+  ctx.fillStyle = "rgba(255,255,255,0.7)";
+  ctx.font = "13px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText("Move mouse to interpolate. Click the correct dot.", 14, 14);
+}
+
+// =============================================================
+// MIDI ↔ Hz + snapping
+// =============================================================
+function midiToHz(m){ return 440 * Math.pow(2, (m - 69) / 12); }
+
+function snapToBin(freqHz, sr, nFft){
+  const binHz = sr / nFft;
+  const kMax = (nFft >> 1) - 1;
+  let k = Math.round(freqHz / binHz);
+  if (k < 1) k = 1;
+  if (k > kMax) k = kMax;
+  return k * binHz;
+}
+
+function clampRootToRange(m, lo=24, hi=36){
+  let x = m;
+  while (x < lo) x += 12;
+  while (x > hi) x -= 12;
+  return Math.max(lo, Math.min(hi, x));
+}
+
+function buildChordFreqs(rootMidi, chordIntervals7, sr=PV_SR, nFft=PV_NFFT){
+  const freqs = new Float32Array(N_BANDS);
+  for (let oct = 0; oct < 7; oct++){
+    for (let j = 0; j < 7; j++){
+      const idx = oct*7 + j;
+      const midi = rootMidi + chordIntervals7[j] + oct*12;
+      freqs[idx] = snapToBin(midiToHz(midi), sr, nFft);
+    }
+  }
+  return freqs;
+}
+
+function buildGainsFromGalaxy(gal){
+  const gains = new Float32Array(N_BANDS);
+  const na = gal.note_amps || {};
+  let maxv = 0;
+  for (let i=0; i<N_BANDS; i++){
+    const v = Number(na[String(i)] ?? 0);
+    const clamped = Number.isFinite(v) ? Math.max(0, v) : 0;
+    gains[i] = clamped;
+    if (clamped > maxv) maxv = clamped;
+  }
+  if (maxv > 1e-12) {
+    const s = 1.0 / maxv;
+    for (let i=0; i<N_BANDS; i++) gains[i] *= s;
+  }
+  // same scaling as before
+  for (let i=0; i<N_BANDS; i++) gains[i] *= 0.6;
+  return gains;
+}
+
+// =============================================================
+// SPECv002 fmt=20 parse
+// =============================================================
+function readU32(dv, off){ return dv.getUint32(off, true); }
+function readF32(dv, off){ return dv.getFloat32(off, true); }
+
+function parseSpecbinV002Fmt20(arrayBuffer){
+  const dv = new DataView(arrayBuffer);
+  const u8 = new Uint8Array(arrayBuffer);
+
+  const magic = String.fromCharCode(...u8.slice(0,8));
+  if (magic !== "SPECv002") throw new Error(`Not SPECv002. magic=${JSON.stringify(magic)}`);
+
+  const version = readU32(dv, 8);
+  const sr      = readU32(dv, 12);
+  const nFft    = readU32(dv, 16);
+  const hop     = readU32(dv, 20);
+  const T       = readU32(dv, 24);
+  const K       = readU32(dv, 28);
+  const fmt     = readU32(dv, 32);
+
+  if (version !== 2) throw new Error(`SPECv002 version != 2 (got ${version})`);
+  if (fmt !== 20) throw new Error(`Unsupported fmt=${fmt} (expected 20)`);
+
+  const headerBytes = 84;
+  const dbMin = readF32(dv, 52);
+  const dbMax = readF32(dv, 56);
+
+  const nVals = T * K;
+  const magBytes = nVals * 2;
+  const phBytes  = nVals * 2;
+  const needed = headerBytes + magBytes + phBytes;
+
+  if (arrayBuffer.byteLength < needed) {
+    throw new Error(`SPECv002 fmt20 truncated. need ${needed}, got ${arrayBuffer.byteLength}`);
+  }
+
+  const magQ = new Uint16Array(arrayBuffer, headerBytes, nVals);
+  const phQ  = new Int16Array(arrayBuffer, headerBytes + magBytes, nVals);
+
+  const magLin = new Float32Array(nVals);
+  const phaseRad = new Float32Array(nVals);
+
+  const dbSpan = (dbMax - dbMin);
+  const inv65535 = 1.0 / 65535.0;
+  const inv32767 = 1.0 / 32767.0;
+
+  for (let i=0; i<nVals; i++){
+    const magDb = dbMin + (magQ[i] * inv65535) * dbSpan;
+    magLin[i] = Math.pow(10, magDb / 20.0);
+    phaseRad[i] = (phQ[i] * inv32767) * Math.PI;
+  }
+
+  // peak normalize if too quiet
+  let peak = 0;
+  for (let i=0; i<nVals; i++){
+    const v = magLin[i];
+    if (v > peak) peak = v;
+  }
+  if (peak > 1e-12 && peak < PEAK_NORM_THRESHOLD) {
+    const s = TARGET_PEAK / peak;
+    for (let i=0; i<nVals; i++) magLin[i] *= s;
+  }
+
+  return { sr, nFft, hop, nFrames: T, nBins: K, magLin, phaseRad, peak };
+}
+
+// =============================================================
+// Load JSON + specbins
+// =============================================================
+let galaxyData = null;
+let chordsData = null;
+let chordNames = [];
+const specbinCache = new Map();
+
+async function loadGalaxyJSON(){
+  const res = await fetch("./galaxy_data.json");
+  if (!res.ok) throw new Error("Could not fetch galaxy_data.json");
+  galaxyData = await res.json();
+  if (!galaxyData?.data || !Array.isArray(galaxyData.data)){
+    throw new Error('galaxy_data.json must be { "data": [ ... ] }');
+  }
+}
+
+async function loadChordsJSON(){
+  const res = await fetch("./chords.json");
+  if (!res.ok) throw new Error("Could not fetch chords.json");
+  chordsData = await res.json();
+  chordNames = Object.keys(chordsData);
+}
+
+async function loadSpecbinForIdx(idx){
+  if (specbinCache.has(idx)) return specbinCache.get(idx);
+  const res = await fetch(`./specbins/${idx}.specbin`);
+  if (!res.ok) throw new Error(`Could not fetch specbins/${idx}.specbin`);
+  const ab = await res.arrayBuffer();
+  const spec = parseSpecbinV002Fmt20(ab);
+  specbinCache.set(idx, spec);
+  return spec;
+}
+
+function groupByType(items){
+  const m = new Map();
+  for (const g of items){
+    const t = (g && typeof g.type === "string") ? g.type : "unknown";
+    if (!m.has(t)) m.set(t, []);
+    m.get(t).push(g);
+  }
+  return m;
+}
+
+// =============================================================
+// Game state
+// =============================================================
+let targetType = null;
+let galaxies = []; // [{g,isCorrect,dot,spec, rootMidi, chordName, freqs, gains}]
+
+function ensureDotSeparation(newDot, existingDots){
+  for (const d of existingDots){
+    if (Math.hypot(newDot.x - d.x, newDot.y - d.y) < HEX_SIZE * 1.05) return false;
+  }
+  return true;
+}
+
+function makeDot(originX, originY){
+  const cell = choice(GRID_DOT);
+  const p = randomPointInCell(cell.q, cell.r, HEX_SIZE, originX, originY);
+  const c2 = pixelToCellIfOnGrid(p.x, p.y, HEX_SIZE, originX, originY, DOT_RADIUS_PLACE) || cell;
+  return { x:p.x, y:p.y, q:c2.q, r:c2.r };
+}
+
+function pickChord7(){
+  for (let tries=0; tries<80; tries++){
+    const name = choice(chordNames);
+    const ints = chordsData[name];
+    if (!Array.isArray(ints) || ints.length < 6) continue;
+    if (ints.length === 7) return { name, ints };
+    if (ints.length === 6) return { name, ints: ints.concat([0]) };
+  }
+  return { name: "maj7_9_11_13", ints: [0,2,4,5,7,9,11] };
+}
+
+function rootFromDot(dot){
+  const raw = CENTER_MIDI + tonnetzOffsetSemitones(dot.q, dot.r);
+  return clampRootToRange(raw, 24, 36);
+}
+
+// =============================================================
+// AUDIO SETUP (NO REVERB, NO SLIDERS)
+// =============================================================
+async function ensureAudio(){
+  if (audioReady) return;
+
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+
+  // Worklets
+  await ac.audioWorklet.addModule("./spectral-looper-worklet.js");
+  await ac.audioWorklet.addModule("./resonant-bank-worklet.js");
+  await ac.audioWorklet.addModule("./osc-bank-worklet.js"); // triangle inside this file
+
+  // Nodes
+  pvNode  = new AudioWorkletNode(ac, "spectral-looper", { outputChannelCount: [1] });
+  resNode = new AudioWorkletNode(ac, "resonant-bank",  { numberOfInputs: 1, outputChannelCount: [1] });
+  oscNode = new AudioWorkletNode(ac, "osc-bank",       { numberOfInputs: 0, outputChannelCount: [1] });
+
+  // Fixed mixes (since sliders removed)
+  resMix = ac.createGain();
+  oscMix = ac.createGain();
+  resMix.gain.value = 1.0;
+  oscMix.gain.value = 0.5;
+
+  hp = ac.createBiquadFilter();
+  hp.type = "highpass";
+  hp.frequency.value = 25;
+  hp.Q.value = 0.707;
+
+  master = ac.createGain();
+  master.gain.value = 0.0; // always start silent
+
+  // Chain:
+  // PV -> RES -> resMix --\
+  // OSC -> oscMix -------+--> HP -> master -> speakers
+  pvNode.connect(resNode).connect(resMix);
+  oscNode.connect(oscMix);
+  resMix.connect(hp);
+  oscMix.connect(hp);
+  hp.connect(master).connect(ac.destination);
+
+  // PV params
+  pvNode.port.postMessage({ type: "setOutputGain", gain: PV_OUTPUT_GAIN });
+  pvNode.port.postMessage({ type: "setRate", rate: PV_RATE });
+
+  // Resonant params (requested)
+  resNode.port.postMessage({
+    type: "setParams",
+    Q: RES_Q,
+    wet: RES_WET,
+    outGain: RES_OUT_GAIN,
+    noiseAmp: RES_NOISE_AMP,
+    coeffUpdateEvery: 1
+  });
+  resNode.port.postMessage({ type: "setSmoothing", gainAlpha: RES_GAIN_ALPHA, freqAlpha: RES_FREQ_ALPHA });
+
+  // Osc params
+  oscNode.port.postMessage({ type: "setParams", outGain: OSC_OUT_GAIN, wet: 1.0 });
+  oscNode.port.postMessage({ type: "setSmoothing", gainAlpha: OSC_GAIN_ALPHA, freqAlpha: OSC_FREQ_ALPHA });
+
+  // Optional: log errors
+  pvNode.port.onmessage  = (e)=>{ if (e.data?.type==="error") console.error("PV error:", e.data.message); };
+  resNode.port.onmessage = (e)=>{ if (e.data?.type==="error") console.error("RES error:", e.data.message); };
+  oscNode.port.onmessage = (e)=>{ if (e.data?.type==="error") console.error("OSC error:", e.data.message); };
+
+  audioReady = true;
+}
+
+function sendSpecbinsToPV(specs){
+  const payload = specs.map(s => ({
+    magLin: s.magLin,
+    phaseRad: s.phaseRad,
+    nFrames: s.nFrames,
+    nBins: s.nBins,
+    nFft: s.nFft,
+    hop: s.hop
+  }));
+  pvNode.port.postMessage({ type: "setBuffers", bufs: payload });
+}
+
+function sendBanksToRes(banks){
+  resNode.port.postMessage({ type: "setBank", bank0: banks[0], bank1: banks[1], bank2: banks[2] });
+}
+
+function sendBanksToOsc(banks){
+  oscNode.port.postMessage({ type: "setBank", bank0: banks[0], bank1: banks[1], bank2: banks[2] });
+}
+
+function setWeights(w0,w1,w2){
+  if (!audioReady) return;
+  const weights = [w0,w1,w2];
+  pvNode.port.postMessage({ type: "setWeights", weights });
+  resNode.port.postMessage({ type: "setWeights", weights });
+  oscNode.port.postMessage({ type: "setWeights", weights });
+}
+
+// =============================================================
+// Round selection
+// =============================================================
+async function newRound(){
+  setFeedback("Loading…", "");
+  el("nextBtn").disabled = true;
+  el("status").textContent = "loading…";
+
+  const items = galaxyData.data;
+  const byType = groupByType(items);
+  const types = Array.from(byType.keys()).filter(Boolean);
+
+  targetType = choice(types);
+  el("targetType").textContent = targetType;
+
+  // 1 correct, 2 decoys
+  const correctGalaxy = choice(byType.get(targetType));
+  const pool = types.filter(t => t !== targetType);
+  const shuffled = [...pool].sort(() => 0.5 - Math.random());
+  const decoyTypes = shuffled.slice(0,2);
+  const decoy1 = choice(byType.get(decoyTypes[0]) || items);
+  const decoy2 = choice(byType.get(decoyTypes[1]) || items);
+
+  const trio = [
+    { g: correctGalaxy, isCorrect: true },
+    { g: decoy1, isCorrect: false },
+    { g: decoy2, isCorrect: false },
+  ].sort(() => 0.5 - Math.random());
+
+  const originX = canvas.width/2;
+  const originY = canvas.height/2 + 12;
+
+  galaxies = [];
+  const placed = [];
+
+  for (let i=0; i<trio.length; i++){
+    let d = null;
+    for (let tries=0; tries<120; tries++){
+      const cand = makeDot(originX, originY);
+      if (ensureDotSeparation(cand, placed)){ d = cand; placed.push(cand); break; }
+    }
+    if (!d) d = makeDot(originX, originY);
+
+    const rootMidi = rootFromDot(d);
+    const { name: chordName, ints: chordInts7 } = pickChord7();
+    const freqs = buildChordFreqs(rootMidi, chordInts7, PV_SR, PV_NFFT);
+    const gains = buildGainsFromGalaxy(trio[i].g);
+
+    galaxies.push({
+      ...trio[i],
+      dot: d,
+      spec: null,
+      rootMidi,
+      chordName,
+      freqs,
+      gains
+    });
+  }
+
+  render(galaxies);
+
+  try{
+    const specs = await Promise.all(galaxies.map(async (obj) => {
+      const spec = await loadSpecbinForIdx(obj.g.idx);
+      obj.spec = spec;
+      return spec;
+    }));
+
+    // check matching params
+    const b0 = specs[0];
+    const ok = specs.every(s => s.nFft===b0.nFft && s.hop===b0.hop && s.nBins===b0.nBins);
+    if (!ok){
+      setFeedback("Specbin mismatch: nFft/hop/nBins must match across the 3 selected galaxies.", "bad");
+      console.error(specs.map(s => ({sr:s.sr, nFft:s.nFft, hop:s.hop, nBins:s.nBins, nFrames:s.nFrames})));
+      el("status").textContent = "";
+      return;
+    }
+
+    if (audioReady){
+      // Fade down, swap buffers/banks, fade back up
+      rampMaster(0.0, SWAP_FADE_OUT_SEC);
+
+      setTimeout(() => {
+        sendSpecbinsToPV(specs);
+
+        const banks = galaxies.map(g => ({ freqs: g.freqs, gains: g.gains }));
+        sendBanksToRes(banks);
+        sendBanksToOsc(banks);
+
+        // keep res params consistent
+        resNode.port.postMessage({
+          type: "setParams",
+          Q: RES_Q,
+          wet: RES_WET,
+          outGain: RES_OUT_GAIN,
+          noiseAmp: RES_NOISE_AMP
+        });
+
+        setWeights(1/3,1/3,1/3);
+        rampMaster(MASTER_GAIN, SWAP_FADE_IN_SEC);
+      }, SWAP_DELAY_MS);
+    }
+
+    el("status").textContent = "ready";
+    setFeedback("Move mouse to interpolate. Click the correct dot.", "");
+
+  } catch (err){
+    console.error(err);
+    el("status").textContent = "";
+    setFeedback(String(err?.message || err), "bad");
+  }
+}
+
+// =============================================================
+// Mouse weights + clicking
+// =============================================================
+function canvasPosFromEvent(e){
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) * (canvas.width / r.width);
+  const y = (e.clientY - r.top) * (canvas.height / r.height);
+  return {x,y};
+}
+
+canvas.addEventListener("mousemove", (e) => {
+  if (!audioReady || galaxies.length !== 3) return;
+  const {x,y} = canvasPosFromEvent(e);
+  const ws = galaxies.map(obj => 1 / (Math.hypot(x - obj.dot.x, y - obj.dot.y) + EPS));
+  const sum = ws[0] + ws[1] + ws[2] + 1e-12;
+  setWeights(ws[0]/sum, ws[1]/sum, ws[2]/sum);
+});
+
+canvas.addEventListener("click", (e) => {
+  if (!audioReady) { setFeedback("Start audio first.", "bad"); return; }
+  if (!el("nextBtn").disabled) return;
+
+  const {x,y} = canvasPosFromEvent(e);
+  let hitIndex = -1;
+  for (let i=0; i<galaxies.length; i++){
+    const d = galaxies[i].dot;
+    if (Math.hypot(x - d.x, y - d.y) <= DOT_R * 1.7){ hitIndex = i; break; }
+  }
+  if (hitIndex < 0) return;
+
+  const picked = galaxies[hitIndex];
+  if (picked.g.type === targetType){
+    setFeedback("✅ Correct! Click Next Round.", "ok");
+    el("nextBtn").disabled = false;
+  } else {
+    setFeedback("❌ Not quite. Try another dot.", "bad");
+  }
+});
+
+// =============================================================
+// Buttons
+// =============================================================
+el("audioBtn").addEventListener("click", async () => {
+  try{
+    await ensureAudio();
+
+    // ALWAYS start silent
+    rampMaster(0.0, 0.001);
+
+    if (ac.state === "suspended") await ac.resume();
+
+    // Pre-roll mute so the “wake-up thump” happens at gain=0
+    await sleep(START_PRE_ROLL_MS);
+
+    el("audioBtn").disabled = true;
+    el("audioBtn").textContent = "Audio Running";
+
+    // If we already have a round loaded, push buffers/banks now while muted
+    if (galaxies.length === 3 && galaxies.every(g => g.spec)){
+      sendSpecbinsToPV(galaxies.map(g => g.spec));
+      const banks = galaxies.map(g => ({ freqs: g.freqs, gains: g.gains }));
+      sendBanksToRes(banks);
+      sendBanksToOsc(banks);
+      setWeights(1/3,1/3,1/3);
+    }
+
+    // Fade in after pre-roll
+    rampMaster(MASTER_GAIN, START_FADE_SEC);
+
+    setFeedback("Audio started. Move mouse to interpolate.", "");
+  } catch (err){
+    console.error(err);
+    setFeedback("Audio failed to start.", "bad");
+  }
+});
+
+el("nextBtn").addEventListener("click", () => newRound());
+
+// =============================================================
+// INIT
+// =============================================================
+(async () => {
+  try{
+    el("status").textContent = "loading json…";
+    await loadGalaxyJSON();
+    await loadChordsJSON();
+    el("status").textContent = "";
+    await newRound();
+  } catch (err){
+    console.error(err);
+    setFeedback("Failed to load json. Serve via http (not file://).", "bad");
+    el("status").textContent = "";
+  }
+})();
+</script>
+</body>
+</html>
